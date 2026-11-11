@@ -8,6 +8,12 @@ Screen Draw puts a transparent, always-on-top canvas over your monitor and gives
   <img src="docs/toolbar.png" alt="Screen Draw toolbar: draw mode off (left) and on (right)" height="520">
 </p>
 
+> **Demo video:** not published yet. A GIF or video will go here.
+
+## The problem
+
+Annotating a screen usually means taking a screenshot, opening an editor, drawing, and sharing the result — or using a presentation tool that takes over the whole screen. Screen Draw draws on the live screen instead, and, unlike most overlays, it lets you switch back to using the apps underneath without losing what you drew.
+
 ## Features
 
 - **Click-through overlay** — with draw mode off, clicks pass to the windows underneath; your drawings stay on screen.
@@ -25,15 +31,19 @@ Screen Draw puts a transparent, always-on-top canvas over your monitor and gives
   <img src="docs/tools.png" alt="Pen, highlighter, line, arrow, rectangle and ellipse strokes" width="640">
 </p>
 
-## Getting started
+## Installation
 
-Requires **Python 3.10+**. Built and tested on **Windows 10/11**.
+Screen Draw runs on **Windows**. It has been used on Windows 11; Windows 10 is expected to work but has not been tested.
+
+### Run from source
+
+Requires **Python 3.10+**.
 
 ```bash
 git clone https://github.com/1-apex/screen-draw.git
 cd screen-draw
 pip install -r requirements.txt
-python screen_draw.py
+python -m screen_draw
 ```
 
 ### Install as a Windows app
@@ -41,7 +51,7 @@ python screen_draw.py
 Build a standalone `ScreenDraw.exe` (no Python needed to run it afterwards) and install it for your user account — no admin rights required:
 
 ```powershell
-.\build.ps1     # builds dist\ScreenDraw\ScreenDraw.exe
+.\build.ps1     # builds dist\ScreenDraw\ScreenDraw.exe and smoke-tests it
 .\install.ps1   # copies it to %LOCALAPPDATA%\Programs\ScreenDraw and adds a Start Menu shortcut
 ```
 
@@ -54,8 +64,10 @@ To remove it again (including the *Start with Windows* entry):
 ```
 
 > If PowerShell blocks the scripts, run them with `powershell -ExecutionPolicy Bypass -File .\build.ps1` (and the same for `install.ps1`).
+>
+> The executable is not code-signed, so Windows SmartScreen may warn the first time you run a build from someone else. Building it yourself avoids that.
 
-## How to use
+## Usage
 
 | Toolbar control | What it does |
 | --- | --- |
@@ -71,27 +83,54 @@ To remove it again (including the *Start with Windows* entry):
 
 **Tray icon** — left-click to show or hide the toolbar. Right-click for *Show/Hide toolbar*, *Draw mode*, *Clear all*, *Start with Windows* and *Quit*.
 
+There are **no keyboard shortcuts** yet; everything is on the toolbar or in the tray menu.
+
 ## How it works
 
-- The overlay is a frameless, translucent Qt window covering the primary monitor.
-- On Windows, the `WS_EX_TRANSPARENT` extended style is toggled via `ctypes` so the overlay ignores the mouse when draw mode is off. In draw mode it paints an almost-invisible fill (alpha 1) so it can catch clicks across the whole screen.
-- Strokes are stored as simple objects; undo keeps snapshots of the stroke list, and the eraser hit-tests each stroke's outline with `QPainterPathStroker`.
-- A `QLocalServer` named pipe keeps it single-instance: a second launch tells the running copy to show its toolbar, then exits.
+Two top-level Qt windows: a full-screen transparent **overlay** that holds and paints the strokes, and the small **toolbar**.
+
+- On Windows, the overlay's `WS_EX_TRANSPARENT` extended style is toggled through `ctypes` so it ignores the mouse when draw mode is off. In draw mode it paints an almost-invisible fill (alpha 1) so it can catch clicks across the whole screen.
+- Strokes live in a small, GUI-free model (`screen_draw/drawing/`); undo keeps snapshots of the stroke list, and the eraser hit-tests each stroke's outline with `QPainterPathStroker`.
+- Only one copy runs: an atomic named lock decides which launch wins, and a local socket lets later launches ask the running copy to show its toolbar.
 - *Start with Windows* writes a per-user entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- Errors are written to `%LOCALAPPDATA%\ScreenDraw\screen-draw.log` (the packaged app has no console).
 
-| File | Purpose |
-| --- | --- |
-| [`screen_draw.py`](screen_draw.py) | The whole app |
-| [`build.ps1`](build.ps1) | Builds the exe with PyInstaller and trims unused Qt modules (~67 MB) |
-| [`install.ps1`](install.ps1) | Per-user install / uninstall with Start Menu shortcut |
-| [`tools/make_icon.py`](tools/make_icon.py) | Renders the vector app icon to `assets/icon.ico` |
+See [docs/architecture.md](docs/architecture.md) for the details.
 
-## Limitations
+```
+screen_draw/
+├── app.py            application lifecycle: logging, single instance, wiring
+├── overlay.py        the transparent canvas and its two modes
+├── toolbar.py        the floating palette
+├── tray.py           system tray icon and menu
+├── icons.py          vector icons
+├── windows.py        all Win32 / registry code
+└── drawing/          GUI-free model: tools, strokes, document with undo
+tests/                pytest suite
+docs/                 architecture, development, releasing, audit
+build.ps1  install.ps1  tools/make_icon.py
+```
 
-- Covers the primary monitor only.
+## Known limitations
+
+- Covers the **primary monitor only**. Multi-monitor support is on the roadmap.
 - Drawings are not saved; they last until you clear them or quit.
-- No keyboard shortcuts yet — everything is on the toolbar.
-- Click-through uses the Win32 API; other platforms fall back to Qt's `WindowTransparentForInput`, which is untested.
+- No keyboard shortcuts.
+- The overlay is a topmost window. It cannot draw above exclusive-fullscreen games or anything else that forces itself above all other windows.
+- Whether the overlay behaves correctly above windows running as administrator has not been tested.
+- The overlay follows a change of the primary screen's size, but that has only been exercised in automated tests, not on a physical display change. Mixed-DPI multi-monitor setups are untested.
+- The click-through fallback for non-Windows platforms (Qt's `WindowTransparentForInput`) exists but is untested; Screen Draw is a Windows tool.
+
+## Troubleshooting
+
+| Problem | What to try |
+| --- | --- |
+| Nothing appears after launching | Look for the tray icon (it may be in the overflow `^`). Left-click it, or launch the app again: that shows the toolbar. |
+| The toolbar is missing or off-screen | Launch the app again, or left-click the tray icon. The toolbar is moved back onto the screen when shown. |
+| I can't click anything | Draw mode is on. Click the pointer/pen button on the toolbar, or untick *Draw mode* in the tray menu. |
+| *Start with Windows* does not stick | A policy or security tool may be blocking the `HKCU\...\Run` entry. The reason is written to the log. |
+| `build.ps1` fails with a self-test error | The trimmed build does not start. Re-run it; if it keeps failing, open an issue with the output. |
+| Something crashed | Attach `%LOCALAPPDATA%\ScreenDraw\screen-draw.log` to a bug report. |
 
 ## Roadmap
 
@@ -99,6 +138,17 @@ To remove it again (including the *Start with Windows* entry):
 - Save or copy the annotated screen as an image
 - Text tool
 - Multi-monitor support
+
+## Development
+
+```powershell
+pip install -r requirements-dev.txt
+python -m pytest          # tests
+python -m ruff check .    # lint
+python -m ruff format .   # format
+```
+
+See [docs/development.md](docs/development.md) for the full guide and [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Releases are described in [docs/releasing.md](docs/releasing.md).
 
 ## License
 
