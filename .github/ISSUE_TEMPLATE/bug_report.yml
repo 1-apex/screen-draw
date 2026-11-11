@@ -1,0 +1,55 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Screen Draw version
+      description: Output of `python -m screen_draw --version`, or the release you downloaded.
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How are you running it?
+      options:
+        - Built with build.ps1 / installed with install.ps1
+        - python -m screen_draw (from source)
+        - Downloaded release
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 23H2
+    validations:
+      required: true
+  - type: textarea
+    id: display
+    attributes:
+      label: Display setup
+      description: Number of monitors, resolution, and display scaling (for example 150%). Relevant for overlay-size and click bugs.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Contents of `%LOCALAPPDATA%\ScreenDraw\screen-draw.log`, if the problem involves a crash or an error.
+      render: text
