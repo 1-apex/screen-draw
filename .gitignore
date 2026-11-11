@@ -1,11 +1,29 @@
+# Python
 __pycache__/
 *.py[cod]
+*.egg-info/
 .venv/
 venv/
 env/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Build output (PyInstaller) and release artifacts
 build/
 dist/
 ScreenDraw.spec
+*.zip
+*.sha256
+
+# Logs
+*.log
+
+# Editors and OS
 .vscode/
 .idea/
 .DS_Store
