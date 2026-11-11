@@ -2,6 +2,7 @@
 
 Usage:  python tools/make_icon.py assets/icon.ico
 """
+
 import io
 import os
 import sys
@@ -13,7 +14,7 @@ from PIL import Image
 from PySide6.QtCore import QBuffer
 from PySide6.QtWidgets import QApplication
 
-import screen_draw
+from screen_draw import icons
 
 SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 
@@ -24,14 +25,13 @@ def main(out_path):
     frames = []
     # Render each size separately so small sizes stay sharp instead of downscaled.
     for size in SIZES:
-        pixmap = screen_draw._pixmap(screen_draw.draw_app_icon, "#ffffff", "#ffffff", size)
+        pixmap = icons.render_pixmap(icons.draw_app_icon, "#ffffff", "#ffffff", size)
         buffer = QBuffer()
         buffer.open(QBuffer.WriteOnly)
         pixmap.toImage().save(buffer, "PNG")
         frames.append(Image.open(io.BytesIO(bytes(buffer.data()))).convert("RGBA"))
     largest = frames[-1]
-    largest.save(out_path, format="ICO", sizes=[(s, s) for s in SIZES],
-                 append_images=frames[:-1])
+    largest.save(out_path, format="ICO", sizes=[(s, s) for s in SIZES], append_images=frames[:-1])
     print(f"wrote {out_path}")
 
 
