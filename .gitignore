@@ -28,3 +28,6 @@ ScreenDraw.spec
 .idea/
 .DS_Store
 Thumbs.db
+
+# Rust version
+rust/target/

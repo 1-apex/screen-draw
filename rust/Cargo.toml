@@ -1,0 +1,46 @@
+[package]
+name = "screen-draw"
+version = "0.2.0-alpha.1"
+edition = "2024"
+license = "MIT"
+publish = false
+build = "build.rs"
+description = "Draw on top of anything on your screen, then click straight through it"
+
+[[bin]]
+name = "ScreenDraw"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+global-hotkey = "0.11"
+pollster = "1"
+tray-icon = { version = "0.29", default-features = false }
+wgpu = { version = "31", default-features = false, features = ["dx12", "metal", "wgsl", "std"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+window-vibrancy = "0.9"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
+strip = true
