@@ -1,0 +1,74 @@
+name: Rust
+
+on:
+  push:
+    branches: [main, rust-prototype]
+    paths: ["rust/**", "assets/**", ".github/workflows/rust.yml"]
+  pull_request:
+    paths: ["rust/**", "assets/**", ".github/workflows/rust.yml"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: rust
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: bash package-mac.sh
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: ScreenDraw-mac
+          path: rust/target/ScreenDraw-mac.zip
+
+      # Opens the real windows and switches modes.
+      - name: Self-test on macOS
+        if: runner.os == 'macOS'
+        run: '"target/Screen Draw.app/Contents/MacOS/ScreenDraw" --self-test'
+
+      # Nobody on the project has a Mac, so this picture is how we see what the app looks like there.
+      - name: Take a screenshot on macOS
+        if: runner.os == 'macOS'
+        run: |
+          "target/Screen Draw.app/Contents/MacOS/ScreenDraw" --exit-after 10 &
+          sleep 5
+          screencapture -x target/screenshot.png
+          wait $!
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: screenshot-mac
+          path: rust/target/screenshot.png
