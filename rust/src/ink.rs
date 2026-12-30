@@ -4,18 +4,23 @@
 use std::f32::consts::TAU;
 use std::rc::Rc;
 
-use crate::shape::{Color, Shape, Vec2};
+use crate::font::Font;
+use crate::shape::{Blend, Color, Shape, Vec2, white};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Pen,
-    Fading,
     Highlighter,
     Line,
     Arrow,
     Rect,
     Ellipse,
+    Laser,
+    Text,
+    /// Removes whole strokes.
     Eraser,
+    /// Removes what is under it, like a real one.
+    PixelEraser,
 }
 
 pub const HIGHLIGHTER_ALPHA: f32 = 90.0 / 255.0;
@@ -25,13 +30,15 @@ pub const ERASER_RADIUS: f32 = 10.0;
 /// Fading ink: how long it stays, then how long it takes to go.
 const FADE_AFTER: f32 = 1.6;
 const FADE_FOR: f32 = 0.9;
+/// How long the trail of the laser pointer is, in seconds.
+const LASER_FOR: f32 = 0.6;
 const CLEAR_FOR: f32 = 0.55;
 const SHRINK_FOR: f32 = 0.18;
 
 impl Tool {
     /// Uses every mouse position. The other drawing tools only use the first and the last.
     pub fn is_freehand(self) -> bool {
-        matches!(self, Tool::Pen | Tool::Fading | Tool::Highlighter)
+        matches!(self, Tool::Pen | Tool::Highlighter | Tool::PixelEraser)
     }
 }
 
@@ -39,10 +46,19 @@ impl Tool {
 #[derive(Clone, Copy, Debug)]
 pub struct Brush {
     pub tool: Tool,
+    /// See-through colors are fine.
     pub color: Color,
     pub width: f32,
     /// Display scale, for sizes that don't depend on the chosen width.
     pub scale: f32,
+    /// Freehand ink that goes away by itself.
+    pub fades: bool,
+}
+
+impl Brush {
+    pub fn letter_size(&self) -> u32 {
+        (14.0 * self.scale + 2.6 * self.width).round() as u32
+    }
 }
 
 fn mid(a: Vec2, b: Vec2) -> Vec2 {
@@ -58,14 +74,42 @@ struct Stroke {
     /// Freehand: every point. Shapes: first and last.
     points: Vec<Vec2>,
     /// Freehand: the smoothed pieces no later point can change, so adding a point is O(1).
-    /// Shapes: the whole shape.
+    /// Shapes: the whole shape. Text: the letters.
     pieces: Vec<Shape>,
+    text: String,
+    /// Text: where the next letter goes, from top to bottom.
+    caret: [Vec2; 2],
 }
 
 impl Stroke {
     fn new(brush: Brush, at: Vec2) -> Self {
         let points = if brush.tool.is_freehand() { vec![at] } else { vec![at, at] };
-        Self { brush, points, pieces: Vec::new() }
+        let caret = [at, [at[0], at[1] + brush.letter_size() as f32]];
+        Self { brush, points, pieces: Vec::new(), text: String::new(), caret }
+    }
+
+    fn set_text(&mut self, text: String, font: &mut Font) {
+        self.text = text;
+        self.pieces.clear();
+        let size = self.brush.letter_size();
+        let ([baseline, next], start) = (font.line(size), self.points[0]);
+        let mut pen = start;
+        for letter in self.text.chars() {
+            if letter == '\n' {
+                pen = [start[0], pen[1] + next];
+                continue;
+            }
+            let glyph = font.glyph(letter, size);
+            let [_, _, w, h] = glyph.place;
+            if w > 0.0 {
+                // On whole pixels, or the letters get blurry.
+                let x = (pen[0] + glyph.offset[0]).round() + w / 2.0;
+                let y = (pen[1] + baseline + glyph.offset[1]).round() + h / 2.0;
+                self.pieces.push(Shape::glyph([x, y], [w / 2.0, h / 2.0], glyph.place, self.brush.color));
+            }
+            pen[0] += glyph.advance;
+        }
+        self.caret = [pen, [pen[0], pen[1] + size as f32]];
     }
 
     fn move_to(&mut self, p: Vec2) {
@@ -90,9 +134,13 @@ impl Stroke {
         if tool == Tool::Highlighter {
             color[3] *= HIGHLIGHTER_ALPHA;
             width *= HIGHLIGHTER_SCALE;
-            return Shape::line(a, b, width, color).merged();
         }
-        Shape::line(a, b, width, color)
+        if tool == Tool::PixelEraser {
+            let width = 2.0 * ERASER_RADIUS * self.brush.scale;
+            return Shape::line(a, b, width, white(1.0)).blend(Blend::Erase);
+        }
+        let line = Shape::line(a, b, width, color);
+        if color[3] < 1.0 { line.blend(Blend::Merged) } else { line }
     }
 
     fn curve(&mut self, a: Vec2, control: Vec2, b: Vec2) {
@@ -152,13 +200,16 @@ impl Stroke {
         self.pieces.iter().copied().chain(self.tail())
     }
 
-    /// Would draw nothing: a shape clicked without dragging.
+    /// Would draw nothing: a shape clicked without dragging, or no text.
     fn is_empty(&self) -> bool {
+        if self.brush.tool == Tool::Text {
+            return self.pieces.is_empty();
+        }
         !self.brush.tool.is_freehand() && self.points[0] == self.points[1]
     }
 
     fn is_touched(&self, at: Vec2, radius: f32) -> bool {
-        self.shapes().any(|s| s.distance(at) <= s.radius + radius)
+        self.shapes().any(|s| s.distance(at) <= radius)
     }
 }
 
@@ -192,17 +243,27 @@ pub struct Ink {
     erased_to: Vec2,
     fading: Vec<Fading>,
     leaving: Vec<Leaving>,
+    /// The trail of the laser pointer: where, how long ago.
+    laser: Vec<(Vec2, f32)>,
+    laser_on: bool,
+    laser_brush: Option<Brush>,
 }
 
 impl Ink {
     /// The button went down. With the eraser this starts erasing.
     pub fn begin(&mut self, brush: Brush, at: Vec2) {
-        if brush.tool == Tool::Eraser {
-            self.erase_recorded = false;
-            self.erased_to = at;
-            self.erase(at, ERASER_RADIUS * brush.scale);
-        } else {
-            self.current = Some(Stroke::new(brush, at));
+        match brush.tool {
+            Tool::Eraser => {
+                self.erase_recorded = false;
+                self.erased_to = at;
+                self.erase(at, ERASER_RADIUS * brush.scale);
+            }
+            Tool::Laser => {
+                self.laser = vec![(at, 0.0)];
+                self.laser_on = true;
+                self.laser_brush = Some(brush);
+            }
+            _ => self.current = Some(Stroke::new(brush, at)),
         }
     }
 
@@ -210,6 +271,8 @@ impl Ink {
     pub fn extend(&mut self, brush: Brush, to: Vec2) {
         if let Some(stroke) = &mut self.current {
             stroke.move_to(to);
+        } else if self.laser_on {
+            self.laser.push((to, 0.0));
         } else if brush.tool == Tool::Eraser {
             // A quick flick must not jump over anything, so also erase between the mouse positions.
             let (from, radius) = (self.erased_to, ERASER_RADIUS * brush.scale);
@@ -222,10 +285,29 @@ impl Ink {
         }
     }
 
-    /// The button came up.
+    pub fn is_typing(&self) -> bool {
+        self.current.as_ref().is_some_and(|s| s.brush.tool == Tool::Text)
+    }
+
+    /// Change the text being typed.
+    pub fn edit(&mut self, font: &mut Font, change: impl FnOnce(&mut String)) {
+        if let Some(stroke) = self.current.as_mut().filter(|s| s.brush.tool == Tool::Text) {
+            let mut text = std::mem::take(&mut stroke.text);
+            change(&mut text);
+            stroke.set_text(text, font);
+        }
+    }
+
+    /// How many actions can be undone.
+    pub fn actions(&self) -> usize {
+        self.history.len()
+    }
+
+    /// The button came up, or the text is complete.
     pub fn finish(&mut self) {
+        self.laser_on = false;
         let Some(stroke) = self.current.take().filter(|s| !s.is_empty()) else { return };
-        if stroke.brush.tool == Tool::Fading {
+        if stroke.brush.fades && stroke.brush.tool != Tool::PixelEraser && stroke.brush.tool.is_freehand() {
             self.fading.push(Fading { stroke, age: 0.0 });
         } else {
             self.history.push(self.strokes.clone());
@@ -236,28 +318,38 @@ impl Ink {
     /// Drop the stroke being drawn.
     pub fn cancel(&mut self) {
         self.current = None;
+        self.laser_on = false;
     }
 
     fn erase(&mut self, at: Vec2, radius: f32) {
-        let (hit, kept): (Vec<_>, Vec<_>) =
-            self.strokes.iter().cloned().partition(|s| s.is_touched(at, radius));
+        // Nothing is left to touch where the other eraser has been since.
+        let rubbed = |s: &Rc<Stroke>| s.brush.tool == Tool::PixelEraser;
+        let last_rub = self.strokes.iter().rposition(|s| rubbed(s) && s.is_touched(at, 0.0));
+        let mut index = 0..;
+        let (hit, kept): (Vec<_>, Vec<_>) = self.strokes.iter().cloned().partition(|s| {
+            let gone = index.next() < last_rub;
+            !rubbed(s) && !gone && s.is_touched(at, radius)
+        });
         if hit.is_empty() {
             return;
         }
+        self.leave(&hit, Exit::Shrink);
         if !self.erase_recorded {
             self.history.push(self.strokes.clone());
             self.erase_recorded = true;
         }
         self.strokes = kept;
-        self.leave(&hit, Exit::Shrink);
     }
 
     pub fn undo(&mut self) {
+        if self.current.take().is_some() {
+            return;
+        }
         let Some(before) = self.history.pop() else { return };
-        let now = std::mem::replace(&mut self.strokes, before);
-        let gone: Vec<_> =
-            now.into_iter().filter(|s| !self.strokes.iter().any(|kept| Rc::ptr_eq(kept, s))).collect();
+        let is_in = |all: &[Rc<Stroke>], s| all.iter().any(|kept| Rc::ptr_eq(kept, s));
+        let gone: Vec<_> = self.strokes.iter().filter(|s| !is_in(&before, s)).cloned().collect();
         self.leave(&gone, Exit::Shrink);
+        self.strokes = before;
     }
 
     /// Remove everything. Undo brings it back, except ink that was fading anyway.
@@ -266,14 +358,36 @@ impl Ink {
         let faded = self.fading.drain(..).flat_map(|f| fade(&f)).collect();
         self.leaving.push(Leaving { shapes: faded, exit: Exit::Sweep, age: 0.0 });
         if !self.strokes.is_empty() {
-            let gone = std::mem::take(&mut self.strokes);
+            let gone = self.strokes.clone();
             self.leave(&gone, Exit::Sweep);
-            self.history.push(gone);
+            self.history.push(std::mem::take(&mut self.strokes));
         }
     }
 
-    fn leave(&mut self, strokes: &[Rc<Stroke>], exit: Exit) {
-        let shapes = strokes.iter().flat_map(|s| s.shapes()).collect();
+    /// Animate strokes out. They must still be in `strokes`, to know what has been rubbed out of them.
+    fn leave(&mut self, gone: &[Rc<Stroke>], exit: Exit) {
+        let mut shapes = Vec::new();
+        for (i, stroke) in self.strokes.iter().enumerate() {
+            if stroke.brush.tool == Tool::PixelEraser || !gone.iter().any(|g| Rc::ptr_eq(g, stroke)) {
+                continue;
+            }
+            let rubs: Vec<Shape> = self.strokes[i..]
+                .iter()
+                .filter(|s| s.brush.tool == Tool::PixelEraser)
+                .flat_map(|s| s.shapes())
+                .collect();
+            if rubs.is_empty() {
+                shapes.extend(stroke.shapes());
+                continue;
+            }
+            for piece in stroke.shapes().flat_map(chop) {
+                let [x, y, z, w] = piece.geo;
+                let middle = if piece.is_box() { [x, y] } else { mid([x, y], [z, w]) };
+                if !rubs.iter().any(|r| r.distance(middle) <= 0.0) {
+                    shapes.push(piece);
+                }
+            }
+        }
         self.leaving.push(Leaving { shapes, exit, age: 0.0 });
     }
 
@@ -287,24 +401,86 @@ impl Ink {
             l.age += dt;
             !l.shapes.is_empty() && l.age < if l.exit == Exit::Sweep { CLEAR_FOR } else { SHRINK_FOR }
         });
-        !(self.fading.is_empty() && self.leaving.is_empty())
+        for point in &mut self.laser {
+            point.1 += dt;
+        }
+        let head = self.laser.last().copied();
+        self.laser.retain(|p| p.1 < LASER_FOR);
+        if let Some((at, _)) = head.filter(|_| self.laser_on) {
+            // The dot itself stays for as long as the button is down.
+            if self.laser.last().is_none_or(|p| p.0 != at) {
+                self.laser.push((at, 0.0));
+            } else if let Some(last) = self.laser.last_mut() {
+                last.1 = 0.0;
+            }
+        }
+        let laser = if self.laser_on { self.laser.len() > 1 } else { !self.laser.is_empty() };
+        laser || !(self.fading.is_empty() && self.leaving.is_empty())
     }
 
     pub fn emit(&self, out: &mut Vec<Shape>, screen_width: f32) {
+        let rubbing = self.current.as_ref().filter(|s| s.brush.tool == Tool::PixelEraser);
         out.extend(self.strokes.iter().flat_map(|s| s.shapes()));
+        out.extend(rubbing.into_iter().flat_map(Stroke::shapes));
         for l in &self.leaving {
             out.extend(l.shapes.iter().map(|s| l.exit.apply(*s, l.age, screen_width)));
         }
         out.extend(self.fading.iter().flat_map(fade));
-        out.extend(self.current.iter().flat_map(Stroke::shapes));
+        if rubbing.is_none() {
+            out.extend(self.current.iter().flat_map(Stroke::shapes));
+        }
+        if let Some(stroke) = self.current.as_ref().filter(|_| self.is_typing()) {
+            let [top, bottom] = stroke.caret;
+            out.push(Shape::line(top, bottom, 2.0 * stroke.brush.scale, stroke.brush.color));
+        }
+        self.emit_laser(out);
     }
+
+    fn emit_laser(&self, out: &mut Vec<Shape>) {
+        let Some(brush) = &self.laser_brush else { return };
+        let width = 5.0 * brush.scale + brush.width * 0.5;
+        let glow =
+            |a, b, width, color, alpha: f32| Shape::line(a, b, width, color).fade(alpha).blend(Blend::Merged);
+        for pair in self.laser.windows(2) {
+            let u = 1.0 - pair[1].1 / LASER_FOR;
+            let (a, b) = (pair[0].0, pair[1].0);
+            out.push(glow(a, b, width * u, brush.color, 0.45 * u).soft(4.0 * width));
+            out.push(glow(a, b, width * u, brush.color, u));
+        }
+        if let Some(&(at, _)) = self.laser.last().filter(|_| self.laser_on) {
+            out.push(glow(at, at, width * 1.6, brush.color, 0.7).soft(5.0 * width));
+            out.push(Shape::dot(at, width * 0.8, brush.color));
+            out.push(Shape::dot(at, width * 0.4, white(0.9)));
+        }
+    }
+}
+
+/// Cut a long line into short ones.
+fn chop(piece: Shape) -> Vec<Shape> {
+    let [x, y, z, w] = piece.geo;
+    let parts = if piece.is_box() { 1.0 } else { (dist([x, y], [z, w]) / 6.0).ceil().max(1.0) };
+    if parts == 1.0 {
+        return vec![piece];
+    }
+    let at = |t: f32| [x + (z - x) * t / parts, y + (w - y) * t / parts];
+    (0..parts as u32)
+        .map(|i| {
+            let ([ax, ay], [bx, by]) = (at(i as f32), at(i as f32 + 1.0));
+            let mut part = piece;
+            part.geo = [ax, ay, bx, by];
+            part
+        })
+        .collect()
 }
 
 impl Exit {
     fn apply(self, shape: Shape, age: f32, screen_width: f32) -> Shape {
-        let mut s = shape.merged();
+        let mut s = shape.blend(Blend::Merged);
         if self == Exit::Shrink {
             let u = age / SHRINK_FOR;
+            if s.is_box() {
+                return s.fade(1.0 - u);
+            }
             s.radius *= 1.0 - u;
             return s.fade(1.0 - u);
         }
@@ -313,6 +489,10 @@ impl Exit {
         let lift = 70.0 * u * u;
         let sway = |y: f32| (y * 0.05 + u * 6.0).sin() * 14.0 * u;
         let [x1, y1, x2, y2] = s.geo;
+        if s.is_box() {
+            s.geo = [x1 + sway(y1), y1 - lift, x2, y2];
+            return s.fade(1.0 - u);
+        }
         s.geo = [x1 + sway(y1), y1 - lift, x2 + sway(y2), y2 - lift];
         s.radius *= 1.0 - u;
         s.fade(1.0 - u)
@@ -328,7 +508,7 @@ fn fade(f: &Fading) -> Vec<Shape> {
         let u = ((t - i as f32 / last * 0.6) / 0.4).clamp(0.0, 1.0);
         if u > 0.0 {
             s.radius *= 1.0 - 0.7 * u;
-            *s = s.merged().fade(1.0 - u);
+            *s = s.blend(Blend::Merged).fade(1.0 - u);
         }
     }
     shapes
@@ -342,7 +522,7 @@ mod tests {
     const RED: Color = [1.0, 0.0, 0.0, 1.0];
 
     fn brush(tool: Tool) -> Brush {
-        Brush { tool, color: RED, width: 4.0, scale: 1.0 }
+        Brush { tool, color: RED, width: 4.0, scale: 1.0, fades: false }
     }
 
     fn draw(ink: &mut Ink, tool: Tool, points: &[Vec2]) {
@@ -494,7 +674,11 @@ mod tests {
     #[test]
     fn fading_ink_stays_then_goes_and_never_enters_undo() {
         let mut ink = Ink::default();
-        draw(&mut ink, Tool::Fading, &[[20.0, 100.0], [100.0, 100.0], [180.0, 100.0]]);
+        let fading = Brush { fades: true, ..brush(Tool::Pen) };
+        ink.begin(fading, [20.0, 100.0]);
+        ink.extend(fading, [100.0, 100.0]);
+        ink.extend(fading, [180.0, 100.0]);
+        ink.finish();
         assert!(ink.step(FADE_AFTER - 0.05));
         assert_eq!((alpha(&ink, 25, 100), alpha(&ink, 175, 100)), (255, 255));
         ink.step(FADE_FOR * 0.5);
@@ -515,6 +699,80 @@ mod tests {
             settle(&mut ink);
             assert!(emitted(&ink).is_empty());
         }
+    }
+
+    #[test]
+    fn the_pixel_eraser_removes_what_is_under_it_and_undo_restores_it() {
+        let mut ink = Ink::default();
+        draw(&mut ink, Tool::Line, &[[0.0, 100.0], [200.0, 100.0]]);
+        draw(&mut ink, Tool::PixelEraser, &[[100.0, 60.0], [100.0, 140.0]]);
+        draw(&mut ink, Tool::Line, &[[0.0, 120.0], [200.0, 120.0]]);
+        assert_eq!([50, 100, 150].map(|x| alpha(&ink, x, 100)), [255, 0, 255]);
+        assert_eq!(alpha(&ink, 100, 120), 255, "later ink is not affected");
+
+        // The other eraser finds nothing in the gap, and does not count the rubbing as a stroke.
+        draw(&mut ink, Tool::Eraser, &[[100.0, 85.0]]);
+        assert_eq!(ink.strokes.len(), 3);
+
+        ink.clear();
+        ink.step(0.001);
+        assert_eq!(alpha(&ink, 100, 100), 0, "the gap stays a gap while the ink leaves");
+        assert!(alpha(&ink, 180, 100) > 0);
+        ink.undo();
+        ink.undo();
+        ink.undo();
+        settle(&mut ink);
+        assert_eq!(alpha(&ink, 100, 100), 255);
+    }
+
+    #[test]
+    fn see_through_ink_crossing_itself_does_not_get_darker() {
+        let half = Brush { color: [1.0, 0.0, 0.0, 0.5], ..brush(Tool::Pen) };
+        let mut ink = Ink::default();
+        ink.begin(half, [40.0, 100.0]);
+        for x in [100.0, 160.0, 100.0, 40.0] {
+            ink.extend(half, [x, 100.0]);
+        }
+        ink.finish();
+        assert_eq!([45, 80, 100].map(|x| alpha(&ink, x, 100)), [128; 3]);
+    }
+
+    #[test]
+    fn typing_makes_one_undoable_stroke_that_can_be_erased() {
+        let (mut ink, mut font) = (Ink::default(), Font::default());
+        ink.begin(brush(Tool::Text), [20.0, 20.0]);
+        assert!(ink.is_typing());
+        ink.edit(&mut font, |t| t.push_str("Hi"));
+        let first_line = ink.current.as_ref().unwrap().caret[0];
+        ink.edit(&mut font, |t| t.push_str("\nyoux"));
+        ink.edit(&mut font, |t| t.truncate(6));
+        let stroke = ink.current.as_ref().unwrap();
+        assert_eq!((stroke.text.as_str(), stroke.pieces.len()), ("Hi\nyou", 5));
+        assert!(stroke.caret[0][1] > first_line[1]);
+        ink.finish();
+        assert!(!ink.is_typing());
+        assert_eq!(ink.actions(), 1);
+        draw(&mut ink, Tool::Eraser, &[[25.0, 35.0]]);
+        assert!(ink.strokes.is_empty());
+
+        ink.begin(brush(Tool::Text), [20.0, 20.0]);
+        ink.edit(&mut font, |t| t.push(' '));
+        ink.finish();
+        assert_eq!(ink.actions(), 2, "blank text leaves nothing");
+    }
+
+    #[test]
+    fn the_laser_leaves_no_ink_and_rests_while_held_still() {
+        let mut ink = Ink::default();
+        ink.begin(brush(Tool::Laser), [10.0, 10.0]);
+        ink.extend(brush(Tool::Laser), [90.0, 90.0]);
+        assert!(ink.step(0.1), "the trail is moving");
+        ink.step(LASER_FOR);
+        assert!(!ink.step(0.1), "only the dot is left, so nothing needs to be drawn again");
+        assert!(alpha(&ink, 90, 90) > 200);
+        ink.finish();
+        settle(&mut ink);
+        assert!(emitted(&ink).is_empty() && ink.actions() == 0);
     }
 
     #[test]

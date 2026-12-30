@@ -2,13 +2,16 @@ use std::ffi::c_void;
 use std::mem::{offset_of, size_of, zeroed};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::Graphics::Gdi::{
+    CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn, UpdateWindow, WINDING,
+};
+
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
@@ -21,18 +24,23 @@ use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LWA_ALPHA, SW_HIDE,
-    SW_SHOWNOACTIVATE, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow,
-    WM_DISPLAYCHANGE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    CreateWindowExW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    HWND_TOPMOST, IsWindowVisible, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WM_DISPLAYCHANGE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
+use winit::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use winit::event_loop::{EventLoopBuilder, EventLoopProxy};
-use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows, WindowExtWindows};
+use winit::monitor::MonitorHandle;
+use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes};
 
-use crate::Event;
+use super::windows_blur::Blur;
+use crate::shape::{Shape, Vec2};
+use crate::{Event, log};
 
 pub const START_AT_LOGIN: &str = "Start with Windows";
 
@@ -94,14 +102,17 @@ impl Instance {
 
 // --- windows -------------------------------------------------------------------------------------
 
-pub fn attributes(attributes: WindowAttributes, owner: Option<&Window>) -> WindowAttributes {
-    let attributes =
-        attributes.with_no_redirection_bitmap(true).with_skip_taskbar(true).with_drag_and_drop(false);
-    // An owned window always stays above its owner: the toolbar can't slip under the overlay.
-    match owner {
-        Some(owner) => attributes.with_owner_window(hwnd(owner) as _),
-        None => attributes,
-    }
+pub fn attributes(attributes: WindowAttributes) -> WindowAttributes {
+    attributes.with_no_redirection_bitmap(true).with_skip_taskbar(true).with_drag_and_drop(false)
+}
+
+/// Windows counts everything in pixels, like we do.
+pub fn position(at: Vec2, _scale: f32) -> Position {
+    PhysicalPosition::new(at[0].round() as i32, at[1].round() as i32).into()
+}
+
+pub fn size(size: Vec2, _scale: f32) -> Size {
+    PhysicalSize::new(size[0].round() as u32, size[1].round() as u32).into()
 }
 
 /// Change extended style bits and check that Windows really applied them.
@@ -161,59 +172,99 @@ pub fn set_click_through(window: &Window, through: bool) -> Result<(), String> {
     }
 }
 
-pub fn prepare_toolbar(window: &Window) -> Result<(), String> {
-    set_style(window, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, 0)?;
-    window.set_corner_preference(CornerPreference::Round);
-    acrylic(hwnd(window))
-}
-
 /// Not winit's set_visible, for the same reason as `set_click_through`.
 pub fn set_visible(window: &Window, visible: bool) {
     // SAFETY: a plain call on a window this process owns.
     unsafe { ShowWindow(hwnd(window), if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
 }
 
-/// Blur what is behind the window. This is the undocumented call that many apps use: the
-/// documented backdrop turns into a flat color whenever the window isn't the active one, and
-/// the toolbar never is.
-fn acrylic(hwnd: HWND) -> Result<(), String> {
-    #[repr(C)]
-    struct AccentPolicy {
-        state: u32,
-        flags: u32,
-        tint: u32, // 0xAABBGGRR
-        animation: u32,
-    }
-    #[repr(C)]
-    struct AttributeData {
-        attribute: u32,
-        data: *mut c_void,
-        size: usize,
-    }
-    const WCA_ACCENT_POLICY: u32 = 19;
-    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
-    type SetWindowCompositionAttribute = unsafe extern "system" fn(HWND, *mut AttributeData) -> i32;
+/// Put a window in front of the others that are always on top, without giving it the keyboard.
+pub fn raise(window: &Window) {
+    const KEEP: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: a plain call on a window this process owns.
+    unsafe { SetWindowPos(hwnd(window), HWND_TOPMOST, 0, 0, 0, 0, KEEP) };
+}
 
-    let mut policy =
-        AccentPolicy { state: ACCENT_ENABLE_ACRYLICBLURBEHIND, flags: 0, tint: 0x5a_24_1c_1a, animation: 0 };
-    let mut data = AttributeData {
-        attribute: WCA_ACCENT_POLICY,
-        data: (&raw mut policy).cast(),
-        size: size_of::<AccentPolicy>(),
-    };
-    // SAFETY: the signature and structs are the widely used ones for this export, which has
-    // been stable since Windows 10; user32 is always loaded in a process with windows.
+/// In physical pixels on the desktop.
+pub fn cursor_position() -> Option<Vec2> {
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: `at` is valid for the call.
+    (unsafe { GetCursorPos(&mut at) } != 0).then_some([at.x as f32, at.y as f32])
+}
+
+/// Only Macs have a part of the screen cut out.
+pub fn notch(_: &MonitorHandle) -> Option<Vec2> {
+    None
+}
+
+/// The window that had the keyboard before the text tool took it.
+pub struct Focus(HWND);
+
+pub fn focus(window: &Window) -> Focus {
+    // SAFETY: plain calls. Windows allows it because the user has just clicked on our window.
     unsafe {
-        let user32 = GetModuleHandleW(w!("user32.dll"));
-        let Some(f) = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast()) else {
-            return Err("this Windows version has no blur-behind support".into());
+        let before = GetForegroundWindow();
+        SetForegroundWindow(hwnd(window));
+        Focus(before)
+    }
+}
+
+impl Focus {
+    pub fn give_back(self, _: &Window) {
+        // SAFETY: Windows checks the handle, in case that window is gone.
+        unsafe { SetForegroundWindow(self.0) };
+    }
+}
+
+/// The blur behind the island, and the holes around the island that clicks go through.
+pub struct Glass {
+    pub window: Arc<Window>,
+    pub problem: Option<String>,
+    blur: Option<Blur>,
+    ui: Arc<Window>,
+}
+
+impl Glass {
+    pub fn new(window: Arc<Window>, ui: Arc<Window>, _: &EventLoopProxy<Event>) -> Result<Self, String> {
+        set_style(&ui, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, 0)?;
+        set_style(&window, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT, 0)?;
+        let (blur, problem) = match Blur::new(hwnd(&window)) {
+            Ok(blur) => (Some(blur), None),
+            Err(e) => (None, Some(e.to_string())),
         };
-        let f: SetWindowCompositionAttribute = std::mem::transmute(f);
-        if f(hwnd, &mut data) == 0 {
-            return Err("Windows refused the blur-behind effect".into());
+        let mut glass = Self { window, problem, blur, ui };
+        glass.shape(&[], 0.0);
+        Ok(glass)
+    }
+
+    /// Blur within the shapes and take clicks there, but not above `top`. In pixels of the windows.
+    pub fn shape(&mut self, blobs: &[Shape], top: f32) {
+        set_region(&self.ui, blobs, 3.0, top);
+        // The glass ends just inside the edge that is drawn on top of it.
+        let inside: Vec<Shape> = blobs.iter().map(|b| b.grown(-0.7)).collect();
+        if let Some(Err(e)) = self.blur.as_mut().map(|blur| blur.shape(&inside, top)) {
+            log::write(&format!("the glass effect stopped: {e}"));
+            self.blur = None;
         }
     }
-    Ok(())
+}
+
+fn set_region(window: &Window, blobs: &[Shape], grow: f32, top: f32) {
+    // SAFETY: every region is deleted here, except the last one, which the window takes over.
+    unsafe {
+        let all = CreateRectRgn(0, 0, 0, 0);
+        for blob in blobs {
+            let points: Vec<POINT> = blob
+                .polygon(grow)
+                .into_iter()
+                .map(|[x, y]| POINT { x: x.round() as i32, y: y.max(top).round() as i32 })
+                .collect();
+            let region = CreatePolygonRgn(points.as_ptr(), points.len() as i32, WINDING);
+            CombineRgn(all, all, region, RGN_OR);
+            DeleteObject(region);
+        }
+        SetWindowRgn(hwnd(window), all, 1);
+    }
 }
 
 // --- tooltips ------------------------------------------------------------------------------------

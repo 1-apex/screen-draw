@@ -5,6 +5,8 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::art;
+use crate::font::{ATLAS, Upload};
 use crate::shape::Shape;
 
 pub struct Gpu {
@@ -12,8 +14,11 @@ pub struct Gpu {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// Indexed by `Shape::is_merged`.
-    pipelines: [wgpu::RenderPipeline; 2],
+    /// Indexed by `Blend`.
+    pipelines: [wgpu::RenderPipeline; 3],
+    icons: wgpu::TextureView,
+    glyphs: wgpu::Texture,
+    sampler: wgpu::Sampler,
     bind_layout: wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
 }
@@ -50,18 +55,70 @@ impl Gpu {
         // Not an sRGB format: colors then blend the way they do in the Python app.
         let format = wgpu::TextureFormat::Bgra8Unorm;
         let module = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+        let viewport = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let texture = |view_dimension| wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension,
+            multisampled: false,
+        };
+        let entries = [
+            viewport,
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            texture(wgpu::TextureViewDimension::D2Array),
+            texture(wgpu::TextureViewDimension::D2),
+        ];
+        let entries: [_; 4] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
+            binding: i as u32,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: entries[i],
+            count: None,
+        });
+        let bind_layout = device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
+        let icons = device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: Some("icons"),
+                size: wgpu::Extent3d {
+                    width: art::SIZE,
+                    height: art::SIZE,
+                    depth_or_array_layers: art::LAYERS,
                 },
-                count: None,
-            }],
+                mip_level_count: art::LEVELS,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &art::pixels(),
+        );
+        let icons = icons.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let glyphs = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glyphs"),
+            size: wgpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -74,7 +131,13 @@ impl Gpu {
             operation: wgpu::BlendOperation::Max,
         };
         let merged = wgpu::BlendState { color: stronger_wins, alpha: stronger_wins };
-        let pipelines = [wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING, merged].map(|blend| {
+        let remove = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let erase = wgpu::BlendState { color: remove, alpha: remove };
+        let pipelines = [wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING, merged, erase].map(|blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("shapes"),
                 layout: Some(&layout),
@@ -86,7 +149,7 @@ impl Gpu {
                         array_stride: size_of::<Shape>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4
+                            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4
                         ],
                     })],
                 },
@@ -110,7 +173,8 @@ impl Gpu {
                 cache: None,
             })
         });
-        let gpu = Self { instance, adapter, device, queue, pipelines, bind_layout, format };
+        let gpu =
+            Self { instance, adapter, device, queue, pipelines, icons, glyphs, sampler, bind_layout, format };
         let canvas = gpu.canvas_on(surface, &window)?;
         Ok((gpu, canvas))
     }
@@ -144,10 +208,19 @@ impl Gpu {
             contents: bytemuck::bytes_of(&[size.width as f32, size.height as f32, 0.0, 0.0]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let glyphs = self.glyphs.create_view(&Default::default());
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.bind_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: viewport.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: viewport.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.icons),
+                },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&glyphs) },
+            ],
         });
         let instances = self.instance_buffer(256);
         Ok(Canvas { surface, config, viewport, bind, instances })
@@ -172,8 +245,22 @@ impl Gpu {
         self.queue.write_buffer(&canvas.viewport, 0, bytemuck::bytes_of(&size));
     }
 
+    pub fn add_glyphs(&self, uploads: &mut Vec<Upload>) {
+        for Upload { at: [x, y], size: [width, height], pixels } in uploads.drain(..) {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    ..self.glyphs.as_image_copy()
+                },
+                &pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width), rows_per_image: None },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+        }
+    }
+
     /// Returns false if nothing was shown and the frame should be tried again.
-    pub fn draw(&self, canvas: &mut Canvas, shapes: &[Shape]) -> bool {
+    pub fn draw(&self, canvas: &mut Canvas, shapes: &[Shape], top: f32) -> bool {
         use wgpu::CurrentSurfaceTexture as Frame;
         let frame = match canvas.surface.get_current_texture() {
             Frame::Success(frame) | Frame::Suboptimal(frame) => frame,
@@ -203,12 +290,15 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
+            let (width, height) = (canvas.config.width, canvas.config.height);
+            let top = (top.round() as u32).min(height);
+            pass.set_scissor_rect(0, top, width, height - top);
             pass.set_bind_group(0, &canvas.bind, &[]);
             pass.set_vertex_buffer(0, canvas.instances.slice(..));
             let mut first = 0;
-            for run in shapes.chunk_by(|a, b| a.is_merged() == b.is_merged()) {
+            for run in shapes.chunk_by(|a, b| a.mode() == b.mode()) {
                 let next = first + run.len() as u32;
-                pass.set_pipeline(&self.pipelines[usize::from(run[0].is_merged())]);
+                pass.set_pipeline(&self.pipelines[run[0].mode() as usize]);
                 pass.draw(0..4, first..next);
                 first = next;
             }
