@@ -2,24 +2,21 @@
 
 use std::fs::File;
 use std::path::PathBuf;
-use std::ptr::{NonNull, null_mut};
+use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::ffi::objc_setExceptionPreprocessor;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol};
-use objc2::{AnyThread, ClassType, MainThreadMarker, define_class, sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObjectProtocol, Sel};
+use objc2::{AnyThread, ClassType, MainThreadMarker, sel};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSImage, NSPanel, NSResponder, NSScreen,
-    NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSImage, NSPanel, NSScreen, NSStatusWindowLevel, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{
-    NSData, NSException, NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration,
-    ns_string,
-};
+use objc2_foundation::{NSData, NSException};
 use winit::dpi::{LogicalPosition, LogicalSize, Position, Size};
 use winit::event_loop::{EventLoopBuilder, EventLoopProxy};
 use winit::monitor::MonitorHandle;
@@ -107,26 +104,39 @@ pub fn size(size: Vec2, scale: f32) -> Size {
     LogicalSize::new(size[0] / scale, size[1] / scale).into()
 }
 
-define_class!(
-    /// A window that can be used while another app stays the active one. winit can only make the normal
-    /// kind, so ours change their class after they are created.
-    // SAFETY: NSPanel may be subclassed. This adds no fields and does not implement Drop.
-    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
-    #[name = "ScreenDrawPanel"]
-    struct Panel;
+unsafe extern "C" {
+    /// Part of macOS, but left out of objc2 because Apple advises against it.
+    fn class_setSuperclass(class: *mut AnyClass, superclass: *const AnyClass) -> *const AnyClass;
+}
 
-    impl Panel {
-        #[unsafe(method(canBecomeKeyWindow))]
-        fn can_become_key(&self) -> bool {
-            true
-        }
+unsafe extern "C-unwind" fn never(_: &AnyObject, _: Sel) -> Bool {
+    Bool::NO
+}
 
-        #[unsafe(method(canBecomeMainWindow))]
-        fn can_become_main(&self) -> bool {
-            false
-        }
+/// Only a panel can be used while another app stays the active one, and winit makes normal windows. So
+/// turn its kind of window into a kind of panel. Changing the class of each window instead would lose
+/// what macOS observes about it, and then macOS stops the app when the window closes.
+fn turn_windows_into_panels() -> Result<(), String> {
+    let class = AnyClass::get(c"WinitWindow").ok_or("winit has a different kind of window")?;
+    let panel = NSPanel::class();
+    if class.superclass() == Some(panel) {
+        return Ok(());
     }
-);
+    if class.superclass() != Some(NSWindow::class()) || panel.instance_size() > class.instance_size() {
+        return Err("this version of macOS has a different kind of panel".into());
+    }
+    let main = class.instance_method(sel!(canBecomeMainWindow)).ok_or("winit's window has changed")?;
+    // SAFETY: a panel is a window, and as checked needs no more memory. All our windows become panels, and
+    // everything here is on the main thread. The new function has the signature of the one it replaces.
+    unsafe {
+        class_setSuperclass((class as *const AnyClass).cast_mut(), panel);
+        main.set_implementation(std::mem::transmute::<
+            unsafe extern "C-unwind" fn(&AnyObject, Sel) -> Bool,
+            Imp,
+        >(never));
+    }
+    Ok(())
+}
 
 fn view(window: &Window) -> Result<&NSView, String> {
     match window.window_handle().map_err(|e| e.to_string())?.as_raw() {
@@ -142,27 +152,9 @@ fn native(window: &Window) -> Result<Retained<NSWindow>, String> {
 
 /// Float above everything on every space, also next to apps in full screen, without becoming active.
 fn make_panel(window: &Window, above_menu_bar: isize) -> Result<(), String> {
-    let native = native(window)?;
-    let class = Panel::class();
-    if class.instance_size() > native.class().instance_size() {
-        return Err("this version of macOS has a different kind of panel".into());
-    }
-    // winit's delegate observes this property. Observing works by changing the class as well, so it has
-    // to end before our change and start again after it, or macOS stops the app when the window closes.
-    let delegate = native.delegate().ok_or("the window has no delegate")?;
-    let delegate: &AnyObject = (*delegate).as_ref();
-    let delegate: &NSObject = delegate.downcast_ref().ok_or("the delegate is not an object")?;
-    let property = ns_string!("effectiveAppearance");
-    let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Old;
-    // SAFETY: the delegate is registered like this when winit makes a window, and removes itself in the end.
-    // The new class has the same superclass and, as checked, needs no more memory.
-    unsafe {
-        native.removeObserver_forKeyPath(delegate, property);
-        AnyObject::set_class(&native, class);
-        native.addObserver_forKeyPath_options_context(delegate, property, options, null_mut());
-    }
-    // SAFETY: it is one now.
-    let panel: Retained<NSPanel> = unsafe { Retained::cast_unchecked(native) };
+    turn_windows_into_panels()?;
+    // SAFETY: winit's windows are panels now.
+    let panel: Retained<NSPanel> = unsafe { Retained::cast_unchecked(native(window)?) };
     panel.setStyleMask(panel.styleMask() | NSWindowStyleMask::NonactivatingPanel);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setHidesOnDeactivate(false);
