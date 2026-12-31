@@ -61,7 +61,7 @@ jobs:
       # Nobody on the project has a Mac, so these pictures are how we see what the app looks like there:
       # the desktop without it, the toolbar that opens when it starts, and the small one it becomes.
       - name: Take screenshots on macOS
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: |
           mkdir target/screenshots
           screencapture -x target/screenshots/1-before.png
@@ -73,7 +73,7 @@ jobs:
           wait $!
 
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         with:
           name: screenshots-mac
           path: rust/target/screenshots

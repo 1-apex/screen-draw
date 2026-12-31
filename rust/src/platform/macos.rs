@@ -2,11 +2,12 @@
 
 use std::fs::File;
 use std::path::PathBuf;
-use std::ptr::NonNull;
-use std::sync::Arc;
+use std::ptr::{NonNull, null_mut};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use block2::RcBlock;
+use objc2::ffi::objc_setExceptionPreprocessor;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{AnyThread, ClassType, MainThreadMarker, define_class, sel};
@@ -15,7 +16,10 @@ use objc2_app_kit::{
     NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
     NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSData, NSObject};
+use objc2_foundation::{
+    NSData, NSException, NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration,
+    ns_string,
+};
 use winit::dpi::{LogicalPosition, LogicalSize, Position, Size};
 use winit::event_loop::{EventLoopBuilder, EventLoopProxy};
 use winit::monitor::MonitorHandle;
@@ -25,15 +29,36 @@ use winit::platform::macos::{
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes};
 
-use crate::Event;
 use crate::island::SIZE;
 use crate::shape::{Shape, Vec2, rasterize};
+use crate::{Event, log};
 
 pub const START_AT_LOGIN: &str = "Start at Login";
 
 /// Lives in the menu bar, without a Dock icon.
 pub fn configure(builder: &mut EventLoopBuilder<Event>) {
     builder.with_activation_policy(ActivationPolicy::Accessory);
+    // SAFETY: the function has the right signature, and passes the exception on to the one before it.
+    let before = unsafe { objc_setExceptionPreprocessor(log_exception) };
+    let _ = BEFORE.set(before);
+}
+
+type OnException = unsafe extern "C" fn(*mut AnyObject) -> *mut AnyObject;
+
+static BEFORE: OnceLock<OnException> = OnceLock::new();
+
+/// Errors in macOS itself would otherwise end the app without saying why.
+unsafe extern "C" fn log_exception(exception: *mut AnyObject) -> *mut AnyObject {
+    // SAFETY: the system calls this with the exception that is being thrown.
+    if let Some(exception) = unsafe { exception.as_ref() }.and_then(|e| e.downcast_ref::<NSException>()) {
+        let reason = exception.reason().map(|r| r.to_string()).unwrap_or_default();
+        log::write(&format!("macOS reported {}: {reason}", exception.name()));
+    }
+    match BEFORE.get() {
+        // SAFETY: it was the system's own function for this.
+        Some(before) => unsafe { before(exception) },
+        None => exception,
+    }
 }
 
 fn library() -> Option<PathBuf> {
@@ -122,8 +147,20 @@ fn make_panel(window: &Window, above_menu_bar: isize) -> Result<(), String> {
     if class.instance_size() > native.class().instance_size() {
         return Err("this version of macOS has a different kind of panel".into());
     }
-    // SAFETY: the new class has the same superclass and, as checked, needs no more memory.
-    unsafe { AnyObject::set_class(&native, class) };
+    // winit's delegate observes this property. Observing works by changing the class as well, so it has
+    // to end before our change and start again after it, or macOS stops the app when the window closes.
+    let delegate = native.delegate().ok_or("the window has no delegate")?;
+    let delegate: &AnyObject = (*delegate).as_ref();
+    let delegate: &NSObject = delegate.downcast_ref().ok_or("the delegate is not an object")?;
+    let property = ns_string!("effectiveAppearance");
+    let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Old;
+    // SAFETY: the delegate is registered like this when winit makes a window, and removes itself in the end.
+    // The new class has the same superclass and, as checked, needs no more memory.
+    unsafe {
+        native.removeObserver_forKeyPath(delegate, property);
+        AnyObject::set_class(&native, class);
+        native.addObserver_forKeyPath_options_context(delegate, property, options, null_mut());
+    }
     // SAFETY: it is one now.
     let panel: Retained<NSPanel> = unsafe { Retained::cast_unchecked(native) };
     panel.setStyleMask(panel.styleMask() | NSWindowStyleMask::NonactivatingPanel);
