@@ -4,6 +4,12 @@ Draw, highlight and annotate directly on top of anything on your screen — then
 
 Screen Draw puts a transparent, always-on-top canvas over your monitor and gives you a small floating toolbar to control it. Toggle draw mode on to sketch over a video, a slide, code, a website, anything. Toggle it off and your mouse goes back to your apps while the annotations stay visible.
 
+## Download
+
+**[Download the new version for Windows and Mac](https://github.com/1-apex/screen-draw/releases)**. There is nothing to build, and the page explains how to open it.
+
+It is an early version, rewritten in Rust: more tools, a new toolbar and support for several monitors. It is tested on Windows 11, but has hardly been used on a Mac yet. Its code is on the [`rust-prototype`](https://github.com/1-apex/screen-draw/tree/rust-prototype/rust) branch. The rest of this page describes the original Python version, for Windows.
+
 <p align="center">
   <img src="docs/toolbar.png" alt="Screen Draw toolbar: draw mode off (left) and on (right)" height="520">
 </p>
