@@ -1,4 +1,4 @@
-"""Models and renders the 3D interface icons. Every icon shares one camera, light rig and set of materials.
+"""Models and renders the 3D interface icons, puffy and glossy like balloons, with one camera and light rig.
 
     blender --background --factory-startup --python assets/icons/render.py -- [options] [icon ...]
 
@@ -19,8 +19,11 @@ ELEVATION = math.radians(25)
 TURN = math.radians(-22)  # the camera stands a little to the left
 FILL = 0.88  # share of the frame that the longest side of an icon takes
 
-VIOLET, BLUE, CORAL, WHITE = "7b5cff", "2f8bff", "ff5a4d", "f3f1fb"
-YELLOW, GREEN, CYAN, INK = "ffd21f", "34d17a", "2fe0ff", "2a2740"
+PUFF = 0.075  # how far rounded parts are blown up
+
+VIOLET, BLUE, CORAL, WHITE = "7a3cff", "0a84ff", "ff2f55", "ffffff"
+YELLOW, GREEN, CYAN, INK = "ffd21f", "17d36b", "2fe0ff", "3a2f8f"
+GOLD, PINK, STEEL = "ffc21a", "ff6fae", "c9d2ff"
 
 
 # --- materials ------------------------------------------------------------------------------------
@@ -42,86 +45,38 @@ def material(name, **inputs):
     return made
 
 
-def clay(color):
+def vinyl(color):
     return material(
-        f"clay {color}",
+        f"vinyl {color}",
         Base_Color=linear(color),
-        Roughness=0.42,
-        Coat_Weight=0.35,
-        Coat_Roughness=0.22,
-        Subsurface_Weight=0.12,
-        Subsurface_Scale=0.15,
-    )
-
-
-def glass(color):
-    return material(
-        f"glass {color}",
-        Base_Color=linear(color),
-        Roughness=0.32,
-        IOR=1.35,
-        Transmission_Weight=0.72,
-        Coat_Weight=0.6,
-        Coat_Roughness=0.12,
-        Emission_Color=linear(color),
-        Emission_Strength=0.12,
+        Roughness=0.16,
+        Coat_Weight=1.0,
+        Coat_Roughness=0.03,
+        Subsurface_Weight=0.15,
+        Subsurface_Scale=0.2,
     )
 
 
 def pane(color):
-    """Thin frosted glass that lets the app behind the icon show through."""
+    """Thin and clear, so that the app behind the icon shows through."""
     return material(
         f"pane {color}",
         Base_Color=linear(color),
-        Roughness=0.35,
-        Coat_Weight=0.8,
-        Coat_Roughness=0.1,
-        Emission_Color=linear(color),
-        Emission_Strength=0.15,
-        Alpha=0.42,
+        Roughness=0.1,
+        Coat_Weight=1.0,
+        Alpha=0.5,
     )
 
 
-def metal(color):
-    return material(f"metal {color}", Base_Color=linear(color), Metallic=1.0, Roughness=0.28)
-
-
-def glow(color, strength=2.2):
+def glow(color):
     return material(
-        f"glow {color} {strength}",
+        f"glow {color}",
         Base_Color=linear(color),
-        Roughness=0.3,
+        Roughness=0.2,
+        Coat_Weight=1.0,
         Emission_Color=linear(color),
-        Emission_Strength=strength,
+        Emission_Strength=0.4,
     )
-
-
-def halo(color):
-    """Light in the air: strongest in the middle of a ball and nothing at its edge."""
-    made = bpy.data.materials.get(f"halo {color}")
-    if made:
-        return made
-    made = bpy.data.materials.new(f"halo {color}")
-    made.use_nodes = True
-    tree = made.node_tree
-    tree.nodes.clear()
-    out, mix = tree.nodes.new("ShaderNodeOutputMaterial"), tree.nodes.new("ShaderNodeMixShader")
-    clear, light = tree.nodes.new("ShaderNodeBsdfTransparent"), tree.nodes.new("ShaderNodeEmission")
-    facing, power = tree.nodes.new("ShaderNodeLayerWeight"), tree.nodes.new("ShaderNodeMath")
-    facing.inputs["Blend"].default_value = 0.5
-    invert = tree.nodes.new("ShaderNodeMath")
-    invert.operation, power.operation = "SUBTRACT", "POWER"
-    invert.inputs[0].default_value = 1.0
-    power.inputs[1].default_value = 2.6
-    light.inputs["Color"].default_value = linear(color)
-    light.inputs["Strength"].default_value = 1.6
-    tree.links.new(facing.outputs["Facing"], invert.inputs[1])
-    tree.links.new(invert.outputs[0], power.inputs[0])
-    tree.links.new(power.outputs[0], mix.inputs[0])
-    tree.links.new(clear.outputs[0], mix.inputs[1])
-    tree.links.new(light.outputs[0], mix.inputs[2])
-    tree.links.new(mix.outputs[0], out.inputs[0])
-    return made
 
 
 # --- modeling -------------------------------------------------------------------------------------
@@ -146,12 +101,27 @@ def bevel(thing, width, segments=6):
     return thing
 
 
-def solid(points, faces, look, round_by=0.0, **place):
+def solid(points, faces, look, round_by=0.0, puffy=True, **place):
     mesh = bpy.data.meshes.new("solid")
     mesh.from_pydata(points, [], faces)
     mesh.update()
     thing = add(mesh, look, **place)
-    return bevel(thing, round_by) if round_by else thing
+    if round_by:
+        bevel(thing, round_by)
+        # Blowing up thin parts would only lose their shape.
+        if puffy and min(max(p[i] for p in points) - min(p[i] for p in points) for i in range(3)) > 0.21:
+            puff(thing)
+    return thing
+
+
+def puff(thing):
+    """Melt the edges away and blow it up a little."""
+    remesh = thing.modifiers.new("remesh", "REMESH")
+    remesh.mode, remesh.voxel_size, remesh.use_smooth_shade = "VOXEL", 0.028, True
+    smooth = thing.modifiers.new("smooth", "SMOOTH")
+    smooth.factor, smooth.iterations = 0.5, 70
+    grow = thing.modifiers.new("grow", "DISPLACE")
+    grow.strength, grow.mid_level = PUFF, 0
 
 
 def block(size, look, round_by, taper=1.0, **place):
@@ -163,6 +133,18 @@ def block(size, look, round_by, taper=1.0, **place):
 
 SQUARE = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
 BOX_FACES = [(3, 2, 1, 0), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+
+
+def band(size, look, **place):
+    """A strap around a block of the same width and depth, wide enough to lie on it once it is puffy."""
+    x, y, z = size
+    return block((x + 0.24, y + 0.24, z), look, z * 0.36, puffy=False, **place)
+
+
+def ring(radius, low, high, look):
+    """A band around something round."""
+    radius += 0.12
+    return lathe([(radius, low), (radius, high)], look, min(0.03, (high - low) * 0.36), puffy=False)
 
 
 def lathe(profile, look, round_by=0.03, sides=96, **place):
@@ -260,10 +242,10 @@ def parts():
 
 
 def pen():
-    lathe([(0.30, 0.0), (0.36, 0.1), (0.36, 1.35), (0.30, 1.5)], clay(VIOLET), 0.05)
-    lathe([(0.375, -0.02), (0.375, 0.12)], metal("ffcf70"), 0.03)
-    lathe([(0.23, -0.42), (0.30, -0.02)], clay(INK), 0.03)
-    # The nib: a leaf of metal with a slit and a hole.
+    lathe([(0.30, 0.0), (0.36, 0.1), (0.36, 1.35), (0.30, 1.5)], vinyl(VIOLET), 0.05)
+    ring(0.375, -0.02, 0.12, vinyl(GOLD))
+    lathe([(0.23, -0.42), (0.30, -0.02)], vinyl(INK), 0.03)
+    # The nib: a leaf with a slit and a hole.
     nib = [
         (0, -1.12),
         (0.12, -0.86),
@@ -273,80 +255,78 @@ def pen():
         (-0.235, -0.56),
         (-0.12, -0.86),
     ]
-    plate(nib, 0.2, metal("ffcf70"), 0.05, at=(0, -0.05, 0))
-    tube([(0, -1.0), (0, -0.66)], 0.016, clay(INK), at=(0, -0.155, 0))
-    ball(0.05, clay(INK), at=(0, -0.14, -0.62))
+    plate(nib, 0.2, vinyl(GOLD), 0.05, at=(0, -0.05, 0))
+    tube([(0, -1.0), (0, -0.66)], 0.016, vinyl(INK), at=(0, -0.155, 0))
+    ball(0.05, vinyl(INK), at=(0, -0.14, -0.62))
     tilt(42)
 
 
 def highlighter():
-    block((0.86, 0.62, 1.25), clay(WHITE), 0.16, at=(0, 0, 0.72))
-    block((0.88, 0.64, 0.3), clay(GREEN), 0.1, at=(0, 0, 0.98))
-    block((0.80, 0.56, 0.42), glass(GREEN), 0.09, taper=0.66, at=(0, 0, -0.08))
+    block((0.86, 0.62, 1.25), vinyl(WHITE), 0.16, at=(0, 0, 0.72))
+    band((0.88, 0.64, 0.3), vinyl(GREEN), at=(0, 0, 0.98))
+    block((0.80, 0.56, 0.42), vinyl(GREEN), 0.09, taper=0.66, at=(0, 0, -0.08))
     # A chisel tip, cut at an angle.
     x, y = 0.21, 0.13
     low = [(sx * x, sy * y, -0.62 + (0.13 if sx > 0 else -0.13)) for sx, sy in SQUARE]
     top = [(sx * x * 1.1, sy * y * 1.1, -0.2) for sx, sy in SQUARE]
-    solid(low + top, BOX_FACES, glow("d8ff3a", 1.1), 0.045)
-    ball(0.40, halo("d8ff3a"), at=(0, 0, -0.52))
+    solid(low + top, BOX_FACES, glow("d8ff3a"), 0.045)
     tilt(38)
 
 
 def shapes():
-    block((0.95, 0.95, 0.95), clay(BLUE), 0.13, at=(0.42, 0.25, -0.38), turn=(0, 0, 18))
-    ball(0.60, glass(VIOLET), at=(-0.48, -0.30, -0.42))
-    tube([(-0.42, 0.28), (0.36, 0.86)], 0.15, clay(CORAL), at=(0, -0.15, 0.05))
-    pointer((0.52, 1.03), 37, 0.40, clay(CORAL)).location.y = -0.15
+    block((0.95, 0.95, 0.95), vinyl(BLUE), 0.13, at=(0.42, 0.25, -0.38), turn=(0, 0, 18))
+    ball(0.60, vinyl(VIOLET), at=(-0.48, -0.30, -0.42))
+    tube([(-0.42, 0.28), (0.36, 0.86)], 0.15, vinyl(CORAL), at=(0, -0.15, 0.05))
+    pointer((0.52, 1.03), 37, 0.40, vinyl(CORAL)).location.y = -0.15
 
 
 def text_icon():
-    text("Aa", 1.7, 0.42, clay(WHITE), (-0.12, 0, 0.1))
+    text("Aa", 1.7, 0.42, vinyl(WHITE), (-0.12, 0, 0.1))
     low, high = -0.72, 0.86
-    tube([(1.12, low), (1.12, high)], 0.095, glow(VIOLET, 0.7))
+    tube([(1.12, low), (1.12, high)], 0.095, glow(VIOLET))
     for z in (low, high):
-        tube([(0.94, z), (1.30, z)], 0.095, glow(VIOLET, 0.7))
+        tube([(0.94, z), (1.30, z)], 0.095, glow(VIOLET))
 
 
 def eraser():
-    block((0.95, 0.62, 0.62), clay("ff8f9c"), 0.13, at=(0, 0, -0.62))
-    block((1.0, 0.67, 1.1), clay(VIOLET), 0.09, at=(0, 0, 0.12))
-    block((1.015, 0.685, 0.2), clay(WHITE), 0.03, at=(0, 0, 0.02))
+    block((0.95, 0.62, 0.62), vinyl(PINK), 0.13, at=(0, 0, -0.62))
+    block((1.0, 0.67, 1.1), vinyl(VIOLET), 0.09, at=(0, 0, 0.12))
+    band((1.015, 0.685, 0.2), vinyl(WHITE), at=(0, 0, 0.02))
     tilt(40)
 
 
 def laser_pointer():
-    lathe([(0.17, -0.55), (0.22, -0.4), (0.22, 1.1), (0.17, 1.22)], clay(INK), 0.04)
-    lathe([(0.232, 0.62), (0.232, 0.74)], glow(CYAN, 1.8), 0.02)
-    lathe([(0.232, -0.36), (0.232, -0.26)], glow(CYAN, 1.8), 0.02)
-    block((0.14, 0.1, 0.3), clay(CORAL), 0.04, at=(0, -0.21, 0.24))
-    ball(0.15, glow("ff2d3d", 3.0), at=(0, 0, -0.62))
-    ball(0.46, halo("ff2d3d"), at=(0, 0, -0.64))
+    lathe([(0.17, -0.55), (0.22, -0.4), (0.22, 1.1), (0.17, 1.22)], vinyl(INK), 0.04)
+    ring(0.232, 0.62, 0.74, glow(CYAN))
+    ring(0.232, -0.36, -0.26, glow(CYAN))
+    block((0.14, 0.1, 0.3), vinyl(CORAL), 0.04, at=(0, -0.294, 0.24))
+    ball(0.15, glow("ff2d3d"), at=(0, 0, -0.62))
     tilt(42)
 
 
 def arrow():
-    tube([(-0.78, -0.78), (0.30, 0.30)], 0.19, clay(CORAL))
-    pointer((0.46, 0.46), 45, 0.56, clay(CORAL))
+    tube([(-0.78, -0.78), (0.30, 0.30)], 0.19, vinyl(CORAL))
+    pointer((0.46, 0.46), 45, 0.56, vinyl(CORAL))
 
 
 def line():
-    tube([(-0.74, -0.74), (0.74, 0.74)], 0.13, clay(WHITE))
+    tube([(-0.74, -0.74), (0.74, 0.74)], 0.13, vinyl(WHITE))
     for end in (-0.74, 0.74):
-        ball(0.27, clay(VIOLET), at=(end, 0, end))
+        ball(0.27, vinyl(VIOLET), at=(end, 0, end))
 
 
 def rectangle():
-    tube(rounded(1.9, 1.4, 0.26), 0.15, clay(BLUE), closed=True)
+    tube(rounded(1.9, 1.4, 0.26), 0.15, vinyl(BLUE), closed=True)
     plate(rounded(1.8, 1.3, 0.22), 0.08, pane(BLUE), 0.02)
 
 
 def circle():
-    tube(arc(0.86, 0, 360, 96)[:-1], 0.16, clay(VIOLET), closed=True)
+    tube(arc(0.86, 0, 360, 96)[:-1], 0.16, vinyl(VIOLET), closed=True)
     plate(arc(0.8, 0, 360, 96)[:-1], 0.08, pane(VIOLET), 0.02)
 
 
 def blur_redact():
-    looks = [glass(WHITE), glass(VIOLET), clay(VIOLET), glass(BLUE), clay(WHITE), clay(BLUE)]
+    looks = [vinyl(WHITE), vinyl(VIOLET), vinyl(VIOLET), vinyl(BLUE), vinyl(WHITE), vinyl(BLUE)]
     pattern = [[0, 2, 1, 4], [3, 4, 5, 1], [2, 1, 0, 3], [5, 0, 3, 2]]
     for row, line in enumerate(pattern):
         for column, look in enumerate(line):
@@ -359,8 +339,8 @@ def color_wheel():
     colors = [CORAL, "ff9f2e", YELLOW, GREEN, BLUE, VIOLET]
     for i, color in enumerate(colors):
         start, end = 90 - i * 60 - 2.5, 90 - (i + 1) * 60 + 2.5
-        plate(arc(0.98, end, start, 20) + arc(0.46, start, end, 20), 0.36, clay(color), 0.06)
-    ball(0.33, clay(WHITE))
+        plate(arc(0.98, end, start, 20) + arc(0.46, start, end, 20), 0.36, vinyl(color), 0.06)
+    ball(0.33, vinyl(WHITE))
 
 
 def stroke(radius, look):
@@ -369,23 +349,23 @@ def stroke(radius, look):
 
 
 def undo():
-    tube(arc(0.62, -150, 100), 0.17, clay(WHITE), at=(0.12, 0, -0.12))
-    pointer((-0.24, 0.49), 188, 0.46, clay(VIOLET))
+    tube(arc(0.62, -150, 100), 0.17, vinyl(WHITE), at=(0.12, 0, -0.12))
+    pointer((-0.24, 0.49), 188, 0.46, vinyl(VIOLET))
 
 
 def clear_canvas():
     lathe([(0.52, -0.85), (0.68, 0.42)], pane(CORAL), 0.09)
-    lathe([(0.80, 0.52), (0.80, 0.70)], clay(CORAL), 0.07)
-    tube(arc(0.24, 0, 180, 24), 0.07, clay(CORAL), at=(0, 0, 0.70))
+    ring(0.80, 0.52, 0.70, vinyl(CORAL))
+    tube(arc(0.24, 0, 180, 24), 0.07, vinyl(CORAL), at=(0, 0, 0.70))
     for x in (-0.24, 0.02, 0.28):
-        tube([(x * 0.86, -0.55), (x, 0.18)], 0.045, clay(WHITE), at=(0, -0.62, 0))
+        tube([(x * 0.86, -0.55), (x, 0.18)], 0.045, vinyl(WHITE), at=(0, -0.62, 0))
 
 
 def pin_lock():
-    lathe([(0.012, -1.15), (0.055, -0.95), (0.055, -0.1)], metal("d9dcec"), 0.0)
+    lathe([(0.012, -1.15), (0.055, -0.95), (0.055, -0.1)], vinyl(STEEL), 0.0)
     lathe(
         [(0.56, -0.16), (0.56, 0.0), (0.27, 0.12), (0.22, 0.52), (0.40, 0.64), (0.40, 0.82)],
-        clay(CORAL),
+        vinyl(CORAL),
         0.05,
     )
     tilt(32)
@@ -404,8 +384,8 @@ ICONS = {
     "circle": circle,
     "blur_redact": blur_redact,
     "color_wheel": color_wheel,
-    "stroke_thin": lambda: stroke(0.075, clay(WHITE)),
-    "stroke_thick": lambda: stroke(0.24, clay(WHITE)),
+    "stroke_thin": lambda: stroke(0.075, vinyl(WHITE)),
+    "stroke_thick": lambda: stroke(0.24, vinyl(WHITE)),
     "undo": undo,
     "clear_canvas": clear_canvas,
     "pin_lock": pin_lock,
@@ -432,9 +412,9 @@ def studio(samples):
     axes = camera.rotation_euler.to_matrix()
     lights = [  # where it is seen from the camera (right, up, towards us), size, power, color
         ((-2.6, 3.2, 3.6), 3.2, 300, (1.0, 0.97, 0.93)),
-        ((3.4, 0.4, 3.0), 4.0, 70, (0.86, 0.90, 1.0)),
+        ((3.4, 0.4, 3.0), 4.0, 84, (0.86, 0.90, 1.0)),
         ((3.0, 2.2, -3.0), 1.6, 330, (0.72, 0.66, 1.0)),
-        ((-3.2, -0.6, -2.6), 1.6, 220, (0.55, 0.82, 1.0)),
+        ((-3.2, -0.6, -2.6), 1.6, 176, (0.55, 0.82, 1.0)),
     ]
     for at, width, power, color in lights:
         lamp = bpy.data.lights.new("light", "AREA")
@@ -445,13 +425,24 @@ def studio(samples):
         scene.collection.objects.link(thing)
     scene.world = bpy.data.worlds.new("world")
     scene.world.use_nodes = True
-    sky = next(n for n in scene.world.node_tree.nodes if n.type == "BACKGROUND")
-    sky.inputs["Color"].default_value = (0.78, 0.80, 1.0, 1.0)
-    sky.inputs["Strength"].default_value = 0.42
+    # A sky with bright bands, for the shiny surfaces to reflect. The pictures themselves stay transparent.
+    tree = scene.world.node_tree
+    sky = next(n for n in tree.nodes if n.type == "BACKGROUND")
+    sky.inputs["Strength"].default_value = 0.7
+    place, split = tree.nodes.new("ShaderNodeTexCoord"), tree.nodes.new("ShaderNodeSeparateXYZ")
+    height, ramp = tree.nodes.new("ShaderNodeMapRange"), tree.nodes.new("ShaderNodeValToRGB")
+    height.inputs["From Min"].default_value = -1
+    colors = ramp.color_ramp.elements
+    colors[0].color, colors[1].color = linear("7f8cff"), linear("ffffff")
+    for at, color in ((0.55, "cfd6ff"), (0.7, "ffffff")):
+        colors.new(at).color = linear(color)
+    tree.links.new(place.outputs["Generated"], split.inputs[0])
+    tree.links.new(split.outputs["Z"], height.inputs["Value"])
+    tree.links.new(height.outputs["Result"], ramp.inputs[0])
+    tree.links.new(ramp.outputs[0], sky.inputs["Color"])
 
     scene.render.engine = "CYCLES"
     scene.cycles.samples, scene.cycles.use_denoising = samples, True
-    scene.cycles.film_transparent_glass = True
     scene.cycles.seed = 1
     scene.render.film_transparent = True
     scene.render.image_settings.file_format = "PNG"
